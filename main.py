@@ -23,6 +23,11 @@ def validate_url(url: str):
 def health():
     return {"status": "ok"}
 
+@app.get("/download")
+def download_from_url(url: HttpUrl, format: str = "mp4"):
+    # GET endpoint for easy testing by pasting a URL into the browser address bar.
+    return download(DownloadRequest(url=url, format=format))
+
 @app.post("/download")
 def download(body: DownloadRequest):
     url = str(body.url)
