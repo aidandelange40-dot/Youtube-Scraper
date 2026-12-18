@@ -6,10 +6,24 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
-from pydantic import HttpUrl
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, HttpUrl
 
-app = FastAPI(title="yt-dlp JSON API", version="1.3.0")
+app = FastAPI(title="yt-dlp JSON API", version="1.4.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
 ALLOWED_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"}
+
+
+class LookupRequest(BaseModel):
+    url: HttpUrl
+    format: str = "mp4"
+    # Complete Netscape cookies.txt contents. Never put this in a URL/query string.
+    cookies: str | None = Field(default=None, max_length=1_000_000)
 
 
 def validate_url(url: str) -> None:
@@ -18,26 +32,16 @@ def validate_url(url: str) -> None:
         raise HTTPException(400, "Only standard YouTube URLs are accepted")
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-
-@app.get("/download")
-def get_direct_url(url: HttpUrl, format: str = "mp4"):
-    """Return JSON metadata and a temporary direct media URL; do not download media."""
-    if format != "mp4":
+def lookup(url: str, file_format: str, cookie_text: str | None = None):
+    if file_format != "mp4":
         raise HTTPException(400, "Only format=mp4 is supported for direct-link responses")
+    validate_url(url)
 
-    video_url = str(url)
-    validate_url(video_url)
     cmd = [
         "yt-dlp", "--no-warnings", "--no-playlist", "--skip-download",
         "--dump-single-json", "-f", "b[ext=mp4]/b",
     ]
-    cookie_path = os.environ.get("YOUTUBE_COOKIES_FILE", "")
     temp_cookie = None
-    cookie_text = os.environ.get("YOUTUBE_COOKIES", "")
     if cookie_text:
         tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="yt-cookies-", suffix=".txt", delete=False)
         try:
@@ -45,18 +49,12 @@ def get_direct_url(url: HttpUrl, format: str = "mp4"):
             tmp.close()
             os.chmod(tmp.name, 0o600)
             temp_cookie = tmp.name
-            cookie_path = temp_cookie
+            cmd += ["--cookies", temp_cookie]
         except Exception:
             tmp.close()
             Path(tmp.name).unlink(missing_ok=True)
             raise
-    if cookie_path:
-        if not Path(cookie_path).is_file():
-            if temp_cookie:
-                Path(temp_cookie).unlink(missing_ok=True)
-            raise HTTPException(500, "Configured YouTube cookies file was not found")
-        cmd += ["--cookies", cookie_path]
-    cmd.append(video_url)
+    cmd.append(url)
 
     try:
         result = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=90)
@@ -76,11 +74,12 @@ def get_direct_url(url: HttpUrl, format: str = "mp4"):
             "format_id": info.get("format_id"),
             "ext": info.get("ext"),
             "direct_url": direct_url,
-            "note": "The direct media URL is temporary and may expire. This endpoint returns JSON and does not download the media file.",
+            "note": "The direct media URL is temporary and may expire. This API returns JSON, not the media file.",
         }
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "Metadata lookup timed out")
     except subprocess.CalledProcessError as exc:
+        # Do not echo cookie contents or command arguments to the caller.
         detail = (exc.stderr or "yt-dlp lookup failed")[-1200:]
         raise HTTPException(502, detail)
     except (json.JSONDecodeError, RuntimeError) as exc:
@@ -88,3 +87,20 @@ def get_direct_url(url: HttpUrl, format: str = "mp4"):
     finally:
         if temp_cookie:
             Path(temp_cookie).unlink(missing_ok=True)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/download")
+def get_direct_url(url: HttpUrl, format: str = "mp4"):
+    """Browser-friendly public-video lookup; no cookies can be sent via this URL."""
+    return lookup(str(url), format)
+
+
+@app.post("/download")
+def post_direct_url(body: LookupRequest):
+    """JSON API for a user's own cookies.txt contents; cookies are not persisted."""
+    return lookup(str(body.url), body.format, body.cookies)
